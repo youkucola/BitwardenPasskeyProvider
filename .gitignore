@@ -1,0 +1,29 @@
+# 构建产物
+src/BitwardenPasskeyProvider/build/
+
+# 部署目录中的二进制与系统写入的元数据；
+# 源 manifest 和 Assets 仍然入库，可通过 tools/build.cmd 重新组装。
+dist/BitwardenPasskeyProvider/BitwardenPasskeyProvider.exe
+dist/BitwardenPasskeyProvider/microsoft.system.package.metadata/
+
+# 临时日志
+*.log
+/tmp/
+
+# Visual Studio / MSBuild 辅助文件
+*.user
+*.suo
+*.aps
+*.pch
+*.vspscc
+*.vssscc
+*.sln.docstates
+.vs/
+ipch/
+
+# 凭据 / 敏感配置（防御性，本仓库目前不含）
+.env
+*.pem
+*.pfx
+secrets.json
+**/secrets/*

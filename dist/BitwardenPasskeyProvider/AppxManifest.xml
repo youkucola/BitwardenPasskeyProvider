@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+
+<!--
+  本 manifest 用于把可执行文件打包成 MSIX，并在系统注册一个 OutOfProc COM server。
+  请在打包前用 tools/new-guid.ps1 同步替换 com:Class Id 与 PluginConfig.h 中 kPluginClsid。
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+  IgnorableNamespaces="uap rescap com">
+
+  <Identity
+    Name="BitwardenPasskey.Provider"
+    Publisher="CN=BitwardenPasskeyProvider"
+    Version="0.1.0.0" />
+
+  <Properties>
+    <DisplayName>Bitwarden Passkey Provider</DisplayName>
+    <PublisherDisplayName>Bitwarden Passkey Provider</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.26100.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-US"/>
+  </Resources>
+
+  <Applications>
+    <Application Id="App" Executable="BitwardenPasskeyProvider.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="Bitwarden Passkey Provider"
+        Description="Use Bitwarden vault passkeys as a Windows third-party passkey provider"
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png" />
+      <Extensions>
+        <uap:Extension Category="windows.protocol">
+          <uap:Protocol Name="bwpasskeyprov" />
+        </uap:Extension>
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:ExeServer Executable="BitwardenPasskeyProvider.exe"
+                           Arguments="-PluginActivated"
+                           DisplayName="Bitwarden Passkey Provider">
+              <com:Class Id="0BC6E9F2-9F6D-4D62-9D86-7AD2D89A6E8F"
+                         DisplayName="Bitwarden Passkey Provider" />
+            </com:ExeServer>
+          </com:ComServer>
+        </com:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>
