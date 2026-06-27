@@ -21,27 +21,38 @@ src/BitwardenPasskeyProvider/
   src/                          实现
   third_party/json.hpp          nlohmann/json 单头依赖
 tools/
-  build.cmd                     一键构建并组装到 dist/
-  Deploy.ps1                    注册 AppX、触发 register/sync
+  Install.cmd / Install.ps1     一键构建 + 部署 + 注册 + 同步
+  Uninstall.cmd / Uninstall.ps1 一键卸载 + 清理日志
+  build.cmd                     仅构建并组装到 dist/
+  Deploy.ps1                    仅部署/注册（旧入口，Install 已覆盖）
   Enable-DevMode.ps1            开启开发者模式（需要管理员）
   Disable-DevMode.ps1           关闭开发者模式
+  dump-webauthn-events.ps1      导出最近 WebAuthN 事件日志
   generate_placeholder_assets.py 生成占位 PNG
 dist/BitwardenPasskeyProvider/  组装好的解包式 MSIX 目录
 ```
 
-## 构建
+## 一键安装
 
 ```cmd
-tools\build.cmd
+tools\Install.cmd
 ```
 
-## 部署（解包式 sideload）
-
-需要管理员同意一次（开发者模式）：
+或直接调用 PowerShell：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\Deploy.ps1 -SyncNow
+powershell -ExecutionPolicy Bypass -File tools\Install.ps1
 ```
+
+可选参数：
+
+- `-SkipBuild`：跳过 MSBuild，直接复用 `src\BitwardenPasskeyProvider\build\x64\Release\bin\BitwardenPasskeyProvider.exe`
+- `-SkipDevMode`：不开启开发者模式
+- `-NoSync`：仅注册不同步元数据
+- `-MSBuildPath <path>`：手动指定 MSBuild.exe
+
+安装会做完：构建 → 复制到 `dist/` → 必要时 elevate 开启开发者模式 → `Add-AppxPackage -Register` →
+触发 `bwpasskeyprov:register` 与 `bwpasskeyprov:sync` → 打印当前状态、日志路径。
 
 完成后：
 
@@ -49,6 +60,14 @@ powershell -ExecutionPolicy Bypass -File tools\Deploy.ps1 -SyncNow
    切到开启。
 2. 系统 Passkeys 列表中应能看到从 Bitwarden 同步过来的 passkey 候选。
 3. 浏览器在支持 third-party passkey 的页面上会显示这些 passkey。
+
+## 一键卸载
+
+```cmd
+tools\Uninstall.cmd
+```
+
+会卸载 Plugin、移除 AppX、清理 plugin 日志、可选关闭开发者模式（`-KeepDevMode` / `-KeepLogs` 控制）。
 
 ## 命令
 
@@ -59,9 +78,13 @@ BitwardenPasskeyProvider.exe status       查询注册/启用状态
 BitwardenPasskeyProvider.exe bw-status    查询 Bitwarden CLI 状态
 BitwardenPasskeyProvider.exe bw-list      解锁并打印 Bitwarden passkey 摘要
 BitwardenPasskeyProvider.exe sync         拉取 Bitwarden passkey 并同步 metadata
+BitwardenPasskeyProvider.exe unregister-clsid <CLSID>
+                                          移除指定 CLSID 的旧 plugin 注册
 ```
 
-也支持 protocol 激活：`bwpasskeyprov:register`、`bwpasskeyprov:sync` 等。
+也支持 protocol 激活：`bwpasskeyprov:register` / `bwpasskeyprov:unregister` /
+`bwpasskeyprov:sync` / `bwpasskeyprov:bw-list` 等。带参数形式：
+`bwpasskeyprov:unregister-clsid?<GUID>`。
 
 ## 凭据
 
@@ -87,12 +110,16 @@ provider 读取以下来源（按优先级）：
   HEX 字节，再回退 base64url。这一点和 webauthn 上的 `credentialId` 字节串一一对应；
   如果按 base64url 解，会得到 27 字节的垃圾数据。
 - `keyValue` 是 base64url(PKCS#8 DER) ECDSA P-256 私钥（首字节 `0x30`）。
-- `MakeCredential` 当前返回 `NTE_NOT_SUPPORTED`，不会在本地生成与 Bitwarden 失同步的私钥。
+- `MakeCredential` 会在本地生成 P-256 私钥，并通过 Bitwarden CLI 把完整 fido2Credentials
+  条目写回 vault；元数据通过 `WebAuthNPluginAuthenticatorAddCredentials` 增量同步给 Windows，
+  不会覆盖已有缓存。
 
 ## 受限
 
-- 本 provider 当前不写回 Bitwarden（counter / 新 passkey）。如果目标站点严格校验
-  signCount 递增，多次登录会失败；这部分需后续接入 `bw edit item`。
 - 用户验证目前依赖 Bitwarden CLI 的解锁状态；尚未集成 `WebAuthNPluginPerformUserVerification`
   触发 Windows Hello 二次确认。
-- AAGUID/CLSID 当前为本仓库占位 GUID，分发前必须替换。
+- `MakeCredential` 已实现写回 Bitwarden（创建 login + fido2Credentials 条目）；
+  signCount 通过 `bw edit item` 写回。受限于 Bitwarden CLI 同步窗口，多设备并发可能出现
+  counter 短暂落后。
+- 仅签发本机生成的 `none` 证明（fmt="none"），不附 attestationCert；如果 RP 强制要求 attestation
+  会被拒绝。
