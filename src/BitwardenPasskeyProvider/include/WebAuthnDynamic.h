@@ -38,6 +38,14 @@ namespace bwpk::dynapi
         HRESULT (WINAPI*)(EXPERIMENTAL_PCWEBAUTHN_CTAPCBOR_GET_ASSERTION_RESPONSE,
                           DWORD*, BYTE**);
 
+    using PFN_DecodeMakeCredentialRequest =
+        HRESULT (WINAPI*)(DWORD, const BYTE*,
+                          EXPERIMENTAL_PWEBAUTHN_CTAPCBOR_MAKE_CREDENTIAL_REQUEST*);
+    using PFN_FreeDecodedMakeCredentialRequest =
+        void (WINAPI*)(EXPERIMENTAL_PWEBAUTHN_CTAPCBOR_MAKE_CREDENTIAL_REQUEST);
+    using PFN_EncodeMakeCredentialResponse =
+        HRESULT (WINAPI*)(PCWEBAUTHN_CREDENTIAL_ATTESTATION, DWORD*, BYTE**);
+
     struct Fns
     {
         PFN_WebAuthNPluginGetAuthenticatorState              GetAuthenticatorState = nullptr;
@@ -54,6 +62,13 @@ namespace bwpk::dynapi
         PFN_FreeDecodedGetAssertionRequest                   FreeDecodedGetAssertion_NonExp = nullptr;
         PFN_EncodeGetAssertionResponse                       EncodeGetAssertion          = nullptr;
         PFN_EncodeGetAssertionResponse                       EncodeGetAssertion_NonExp   = nullptr;
+
+        PFN_DecodeMakeCredentialRequest                      DecodeMakeCredential        = nullptr;
+        PFN_DecodeMakeCredentialRequest                      DecodeMakeCredential_NonExp = nullptr;
+        PFN_FreeDecodedMakeCredentialRequest                 FreeDecodedMakeCredential   = nullptr;
+        PFN_FreeDecodedMakeCredentialRequest                 FreeDecodedMakeCredential_NonExp = nullptr;
+        PFN_EncodeMakeCredentialResponse                     EncodeMakeCredential        = nullptr;
+        PFN_EncodeMakeCredentialResponse                     EncodeMakeCredential_NonExp = nullptr;
 
         bool LoadedAll() const
         {

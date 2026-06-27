@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <objbase.h>
+#include <combaseapi.h>
 #include <unknwn.h>
 #include <pluginauthenticator.h>
 
@@ -13,6 +14,7 @@
 #include "PluginConfig.h"
 #include "PluginRegistrationManager.h"
 #include "StringUtil.h"
+#include "WebAuthnDynamic.h"
 #include "third_party/json.hpp"
 
 namespace bwpk
@@ -56,14 +58,27 @@ namespace bwpk
     // ---------------------------------------------------------
     // 模式二：管理 CLI。提供 register / unregister / status / sync / list
     // ---------------------------------------------------------
+    static bool g_quietStdio = false;
+    static void AppendLog(const std::string& line);
+
     static void PrintLine(const std::wstring& s)
     {
+        if (g_quietStdio)
+        {
+            AppendLog("info: " + str::Narrow(s) + "\n");
+            return;
+        }
         auto utf8 = str::Narrow(s);
         std::fwrite(utf8.data(), 1, utf8.size(), stdout);
         std::fputc('\n', stdout);
     }
     static void PrintErr(const std::wstring& s)
     {
+        if (g_quietStdio)
+        {
+            AppendLog("err: " + str::Narrow(s) + "\n");
+            return;
+        }
         auto utf8 = str::Narrow(s);
         std::fwrite(utf8.data(), 1, utf8.size(), stderr);
         std::fputc('\n', stderr);
@@ -237,6 +252,38 @@ namespace bwpk
         PrintLine(L"已卸载。");
         return 0;
     }
+
+    static int CmdUnregisterCustom(const std::wstring& clsidStr)
+    {
+        // 通过动态加载直接卸载指定 CLSID，用于换 GUID 时清理旧注册。
+        const dynapi::Fns* fns = nullptr;
+        if (!dynapi::EnsureLoaded(&fns))
+        {
+            PrintErr(L"webauthn.dll 不可用");
+            return 1;
+        }
+        std::wstring wrapped = (!clsidStr.empty() && clsidStr.front() == L'{')
+            ? clsidStr : (L"{" + clsidStr + L"}");
+        GUID g{};
+        if (FAILED(CLSIDFromString(wrapped.c_str(), &g)))
+        {
+            PrintErr(L"非法 CLSID 字符串");
+            return 1;
+        }
+        HRESULT hr = fns->RemoveAuthenticator(g);
+        if (FAILED(hr))
+        {
+            wchar_t hex[16];
+            std::swprintf(hex, 16, L"0x%08X", static_cast<unsigned>(hr));
+            PrintErr(L"卸载失败 hr=" + std::wstring(hex));
+            AppendLog("unregister-clsid failed: " + str::Narrow(clsidStr)
+                      + " hr=" + std::to_string(static_cast<unsigned>(hr)) + "\n");
+            return 1;
+        }
+        PrintLine(L"已卸载指定 CLSID。");
+        AppendLog("unregister-clsid ok: " + str::Narrow(clsidStr) + "\n");
+        return 0;
+    }
     static int CmdStatus()
     {
         auto s = PluginRegistrationManager::Instance().QueryState();
@@ -326,8 +373,50 @@ int wmain(int argc, wchar_t** argv)
 {
     using namespace bwpk;
 
-    // 用 UTF-8 输出，避免中文丢字节；Console UTF-8 codepage 让 cmd 也能显示。
-    SetConsoleOutputCP(CP_UTF8);
+    // 判断当前是否为自动激活（COM 激活或协议跳转）：
+    //  -PluginActivated  : ComServer 激活
+    //  bwpasskeyprov:... : protocol activation
+    bool autoActivated = false;
+    for (int i = 1; i < argc; ++i)
+    {
+        if (wcscmp(argv[i], kPluginActivatedArg) == 0)
+        { autoActivated = true; break; }
+        if (wcsncmp(argv[i], L"bwpasskeyprov:", 14) == 0)
+        { autoActivated = true; break; }
+    }
+    // 自动激活时立刻隐藏控制台窗口（如果父进程给我们附了一个），
+    // 并释放控制台句柄，避免后续 fwrite stdout 触发输出。
+    if (autoActivated)
+    {
+        g_quietStdio = true;
+        if (HWND hwnd = GetConsoleWindow()) ShowWindow(hwnd, SW_HIDE);
+        FreeConsole();
+    }
+    else
+    {
+        // GUI 子系统下默认没有 stdout/stderr。
+        // 1. 如果父进程已经把 stdout 重定向到文件/管道，stdout 句柄已可用；
+        // 2. 否则尝试 attach 到父终端的 console；
+        // 3. 都失败则把 PrintLine/PrintErr 走日志文件。
+        HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        bool stdoutValid = hOut != INVALID_HANDLE_VALUE && hOut != nullptr;
+        if (!stdoutValid && AttachConsole(ATTACH_PARENT_PROCESS))
+        {
+            FILE* dummy = nullptr;
+            freopen_s(&dummy, "CONOUT$", "w", stdout);
+            freopen_s(&dummy, "CONOUT$", "w", stderr);
+            SetConsoleOutputCP(CP_UTF8);
+            stdoutValid = true;
+        }
+        if (!stdoutValid)
+        {
+            g_quietStdio = true;
+        }
+        else
+        {
+            SetConsoleOutputCP(CP_UTF8);
+        }
+    }
 
     for (int i = 1; i < argc; ++i)
     {
@@ -337,13 +426,31 @@ int wmain(int argc, wchar_t** argv)
 
     if (argc < 2) { PrintUsage(); return 0; }
     std::wstring cmd = argv[1];
+    std::wstring extraArg;
 
-    // Protocol activation：argv[1] 形如 "bwpasskeyprov:register"
+    // Protocol activation：argv[1] 形如 "bwpasskeyprov:register" 或
+    // "bwpasskeyprov:unregister-clsid?{GUID}"
     if (cmd.rfind(L"bwpasskeyprov:", 0) == 0)
+    {
         cmd = cmd.substr(14);
+        // 子参数用 '?' 分隔
+        auto pos = cmd.find(L'?');
+        if (pos != std::wstring::npos)
+        {
+            extraArg = cmd.substr(pos + 1);
+            cmd = cmd.substr(0, pos);
+        }
+    }
 
     if (cmd == L"register")    return CmdRegister();
     if (cmd == L"unregister")  return CmdUnregister();
+    if (cmd == L"unregister-clsid")
+    {
+        // 来源可以是 argv[2]（直接 CLI）或 extraArg（协议激活）
+        std::wstring clsid = (argc >= 3) ? std::wstring(argv[2]) : extraArg;
+        if (clsid.empty()) { PrintErr(L"用法: unregister-clsid <CLSID>"); return 1; }
+        return CmdUnregisterCustom(clsid);
+    }
     if (cmd == L"status")      return CmdStatus();
     if (cmd == L"bw-status")   return CmdBwStatus();
     if (cmd == L"bw-list")     return CmdBwList();

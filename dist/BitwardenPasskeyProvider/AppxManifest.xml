@@ -47,7 +47,7 @@
             <com:ExeServer Executable="BitwardenPasskeyProvider.exe"
                            Arguments="-PluginActivated"
                            DisplayName="Bitwarden Passkey Provider">
-              <com:Class Id="0BC6E9F2-9F6D-4D62-9D86-7AD2D89A6E8F"
+              <com:Class Id="628404BE-8822-4977-82A7-83374455CB12"
                          DisplayName="Bitwarden Passkey Provider" />
             </com:ExeServer>
           </com:ComServer>

@@ -354,4 +354,171 @@ namespace bwpk::pk
         enc.Int(-3); enc.Bytes(y);
         return enc.take();
     }
+
+    bool GenerateP256(std::vector<uint8_t>& dOut,
+                      std::vector<uint8_t>& xOut,
+                      std::vector<uint8_t>& yOut)
+    {
+        dOut.clear(); xOut.clear(); yOut.clear();
+        BCRYPT_ALG_HANDLE hAlg = nullptr;
+        if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0) != 0)
+            return false;
+        BCRYPT_KEY_HANDLE hKey = nullptr;
+        NTSTATUS st = BCryptGenerateKeyPair(hAlg, &hKey, 256, 0);
+        if (st == 0) st = BCryptFinalizeKeyPair(hKey, 0);
+        if (st != 0) { if (hKey) BCryptDestroyKey(hKey); BCryptCloseAlgorithmProvider(hAlg, 0); return false; }
+
+        ULONG cb = 0;
+        st = BCryptExportKey(hKey, nullptr, BCRYPT_ECCPRIVATE_BLOB, nullptr, 0, &cb, 0);        if (st != 0 || cb < sizeof(BCRYPT_ECCKEY_BLOB) + 96)
+        {
+            BCryptDestroyKey(hKey); BCryptCloseAlgorithmProvider(hAlg, 0); return false;
+        }
+        std::vector<uint8_t> blob(cb);
+        ULONG cbOut = 0;
+        st = BCryptExportKey(hKey, nullptr, BCRYPT_ECCPRIVATE_BLOB,
+            blob.data(), cb, &cbOut, 0);
+        BCryptDestroyKey(hKey);
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+        if (st != 0) return false;
+        cb = cbOut;
+
+        auto* hdr = reinterpret_cast<BCRYPT_ECCKEY_BLOB*>(blob.data());
+        if (hdr->cbKey != 32) return false;
+        const uint8_t* body = blob.data() + sizeof(BCRYPT_ECCKEY_BLOB);
+        xOut.assign(body,      body + 32);
+        yOut.assign(body + 32, body + 64);
+        dOut.assign(body + 64, body + 96);
+        return true;
+    }
+
+    namespace
+    {
+        // base64url（无 padding）
+        std::string Base64UrlNoPad(const std::vector<uint8_t>& bytes)
+        {
+            static constexpr char kAlpha[] =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                "abcdefghijklmnopqrstuvwxyz"
+                "0123456789-_";
+            std::string out;
+            out.reserve((bytes.size() + 2) / 3 * 4);
+            uint32_t buf = 0;
+            int bits = 0;
+            for (uint8_t c : bytes)
+            {
+                buf = (buf << 8) | c;
+                bits += 8;
+                while (bits >= 6)
+                {
+                    bits -= 6;
+                    out.push_back(kAlpha[(buf >> bits) & 0x3F]);
+                }
+            }
+            if (bits > 0) out.push_back(kAlpha[(buf << (6 - bits)) & 0x3F]);
+            return out;
+        }
+
+        // 写 ASN.1 DER length（短/长形式）
+        void AppendDerLen(std::vector<uint8_t>& out, size_t len)
+        {
+            if (len < 0x80)
+            {
+                out.push_back(static_cast<uint8_t>(len));
+            }
+            else if (len <= 0xFF)
+            {
+                out.push_back(0x81);
+                out.push_back(static_cast<uint8_t>(len));
+            }
+            else
+            {
+                out.push_back(0x82);
+                out.push_back(static_cast<uint8_t>((len >> 8) & 0xFF));
+                out.push_back(static_cast<uint8_t>(len & 0xFF));
+            }
+        }
+
+        // INTEGER 0
+        void AppendDerIntZero(std::vector<uint8_t>& out)
+        {
+            out.push_back(0x02); out.push_back(0x01); out.push_back(0x00);
+        }
+    }
+
+    std::string EncodeP256Pkcs8Base64Url(const std::vector<uint8_t>& d,
+                                         const std::vector<uint8_t>& x,
+                                         const std::vector<uint8_t>& y)
+    {
+        if (d.size() != 32 || x.size() != 32 || y.size() != 32) return {};
+
+        // ECPrivateKey (RFC 5915):
+        //   SEQUENCE {
+        //     version INTEGER (1),
+        //     privateKey OCTET STRING (d),
+        //     [0] OID prime256v1,
+        //     [1] BIT STRING (uncompressed public key: 04 || X || Y)
+        //   }
+        std::vector<uint8_t> ecBody;
+        // version = 1
+        ecBody.push_back(0x02); ecBody.push_back(0x01); ecBody.push_back(0x01);
+        // privateKey OCTET STRING
+        ecBody.push_back(0x04); ecBody.push_back(32);
+        ecBody.insert(ecBody.end(), d.begin(), d.end());
+
+        // [0] parameters: OID 1.2.840.10045.3.1.7 = prime256v1
+        // OID DER: 06 08 2A 86 48 CE 3D 03 01 07
+        const uint8_t kOidPrime256v1[] = {
+            0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07
+        };
+        ecBody.push_back(0xA0);
+        AppendDerLen(ecBody, sizeof(kOidPrime256v1));
+        ecBody.insert(ecBody.end(), kOidPrime256v1, kOidPrime256v1 + sizeof(kOidPrime256v1));
+
+        // [1] BIT STRING containing uncompressed public key
+        std::vector<uint8_t> bitStringInner;
+        bitStringInner.push_back(0x00); // 未使用 bits = 0
+        bitStringInner.push_back(0x04); // uncompressed prefix
+        bitStringInner.insert(bitStringInner.end(), x.begin(), x.end());
+        bitStringInner.insert(bitStringInner.end(), y.begin(), y.end());
+        std::vector<uint8_t> bitStringWrap;
+        bitStringWrap.push_back(0x03);
+        AppendDerLen(bitStringWrap, bitStringInner.size());
+        bitStringWrap.insert(bitStringWrap.end(), bitStringInner.begin(), bitStringInner.end());
+        ecBody.push_back(0xA1);
+        AppendDerLen(ecBody, bitStringWrap.size());
+        ecBody.insert(ecBody.end(), bitStringWrap.begin(), bitStringWrap.end());
+
+        std::vector<uint8_t> ecPrivateKeyDer;
+        ecPrivateKeyDer.push_back(0x30);
+        AppendDerLen(ecPrivateKeyDer, ecBody.size());
+        ecPrivateKeyDer.insert(ecPrivateKeyDer.end(), ecBody.begin(), ecBody.end());
+
+        // PrivateKeyInfo (RFC 5208):
+        //   SEQUENCE {
+        //     version INTEGER (0),
+        //     AlgorithmIdentifier { OID 1.2.840.10045.2.1 (ecPublicKey), OID prime256v1 },
+        //     OCTET STRING (ECPrivateKey DER)
+        //   }
+        // AlgorithmIdentifier 完整 DER:
+        //   30 13 06 07 2A 86 48 CE 3D 02 01  06 08 2A 86 48 CE 3D 03 01 07
+        const uint8_t kAlgIdEcdsaP256[] = {
+            0x30, 0x13,
+            0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01,
+            0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07
+        };
+
+        std::vector<uint8_t> body;
+        AppendDerIntZero(body);
+        body.insert(body.end(), kAlgIdEcdsaP256, kAlgIdEcdsaP256 + sizeof(kAlgIdEcdsaP256));
+        body.push_back(0x04);
+        AppendDerLen(body, ecPrivateKeyDer.size());
+        body.insert(body.end(), ecPrivateKeyDer.begin(), ecPrivateKeyDer.end());
+
+        std::vector<uint8_t> pkcs8;
+        pkcs8.push_back(0x30);
+        AppendDerLen(pkcs8, body.size());
+        pkcs8.insert(pkcs8.end(), body.begin(), body.end());
+
+        return Base64UrlNoPad(pkcs8);
+    }
 }

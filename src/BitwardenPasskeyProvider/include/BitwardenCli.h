@@ -80,6 +80,29 @@ namespace bwpk::bw
                       const std::string& session,
                       std::wstring* error = nullptr);
 
+        // 创建 item：encodedJson 是已 base64 编码的 item JSON。
+        // 成功后 newItemIdOut 接收新条目 id。
+        bool CreateItem(const std::string& encodedJson,
+                        const std::string& session,
+                        std::string& newItemIdOut,
+                        std::wstring* error = nullptr);
+
+        // 创建带有 FIDO2 passkey 的 login item，已封装编码细节。
+        // credentialIdUuid 应是 36 字符的 UUID 字符串；keyValueB64Url 是 base64url(PKCS#8)。
+        bool CreatePasskeyItem(const std::string& itemName,
+                               const std::string& rpId,
+                               const std::string& rpName,
+                               const std::string& userHandleB64Url,
+                               const std::string& userName,
+                               const std::string& userDisplayName,
+                               const std::string& credentialIdUuid,
+                               const std::string& keyValueB64Url,
+                               uint32_t counter,
+                               bool discoverable,
+                               const std::string& session,
+                               std::string& newItemIdOut,
+                               std::wstring* error = nullptr);
+
         // 把指定 credentialId(UUID 字符串) 的 fido2 counter 改为 newCounter
         // 并通过 bw edit 写回。失败不抛异常，只通过返回值与 error 报告。
         bool UpdateFido2Counter(const std::string& itemId,

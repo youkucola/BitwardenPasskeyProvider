@@ -12,6 +12,7 @@
 
 #include "BitwardenCli.h"
 #include "BitwardenPasskey.h"
+#include "Cbor.h"
 #include "Crypto.h"
 #include "PluginConfig.h"
 #include "PluginRegistrationManager.h"
@@ -216,6 +217,41 @@ namespace bwpk
             auth.push_back(static_cast<uint8_t>(signCount & 0xFF));
             return auth;
         }
+        // 把 16 字节随机数格式化为 RFC 4122 UUID 字符串
+        std::string FormatUuidLike(const uint8_t b[16])
+        {
+            char buf[37];
+            std::snprintf(buf, sizeof(buf),
+                "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                b[0],b[1],b[2],b[3], b[4],b[5], b[6],b[7],
+                b[8],b[9], b[10],b[11],b[12],b[13],b[14],b[15]);
+            return std::string(buf);
+        }
+
+        // base64url（无 padding）—— 用于 userHandle 等回写
+        std::string Base64UrlNoPad(const uint8_t* data, size_t n)
+        {
+            static constexpr char kAlpha[] =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                "abcdefghijklmnopqrstuvwxyz"
+                "0123456789-_";
+            std::string out;
+            out.reserve((n + 2) / 3 * 4);
+            uint32_t buf = 0;
+            int bits = 0;
+            for (size_t i = 0; i < n; ++i)
+            {
+                buf = (buf << 8) | data[i];
+                bits += 8;
+                while (bits >= 6)
+                {
+                    bits -= 6;
+                    out.push_back(kAlpha[(buf >> bits) & 0x3F]);
+                }
+            }
+            if (bits > 0) out.push_back(kAlpha[(buf << (6 - bits)) & 0x3F]);
+            return out;
+        }
     } // namespace
 
     // -------- PasskeyProviderImpl --------
@@ -243,12 +279,252 @@ namespace bwpk
     }
 
     HRESULT PasskeyProviderImpl::MakeCredential(
-        PCWEBAUTHN_PLUGIN_OPERATION_REQUEST /*req*/,
+        PCWEBAUTHN_PLUGIN_OPERATION_REQUEST req,
         PWEBAUTHN_PLUGIN_OPERATION_RESPONSE resp)
     {
-        if (resp) { resp->cbEncodedResponse = 0; resp->pbEncodedResponse = nullptr; }
-        // MVP：当前版本仅支持使用 Bitwarden 已有 passkey 登录，不支持创建。
-        return NTE_NOT_SUPPORTED;
+        if (!req || !resp) return E_INVALIDARG;
+        *resp = {};
+        if (req->requestType != WEBAUTHN_PLUGIN_REQUEST_TYPE_CTAP2_CBOR)
+            return E_NOTIMPL;
+
+        const dynapi::Fns* fns = nullptr;
+        if (!dynapi::EnsureLoaded(&fns))
+        {
+            LogLine("MakeCredential: webauthn.dll 动态绑定失败");
+            return E_NOTIMPL;
+        }
+
+        // 1. 解码 MakeCredential 请求；两套导出按 GetAssertion 一样顺序尝试。
+        EXPERIMENTAL_PWEBAUTHN_CTAPCBOR_MAKE_CREDENTIAL_REQUEST decoded = nullptr;
+        bool usedExperimental = true;
+        HRESULT hr = E_NOTIMPL;
+        if (fns->DecodeMakeCredential)
+            hr = fns->DecodeMakeCredential(req->cbEncodedRequest, req->pbEncodedRequest, &decoded);
+        if (FAILED(hr) || !decoded)
+        {
+            if (fns->DecodeMakeCredential_NonExp)
+            {
+                usedExperimental = false;
+                hr = fns->DecodeMakeCredential_NonExp(req->cbEncodedRequest, req->pbEncodedRequest, &decoded);
+            }
+        }
+        if (FAILED(hr) || !decoded)
+        {
+            LogLine("MakeCredential: Decode 失败 hr=0x" + std::to_string(static_cast<uint32_t>(hr)));
+            return hr;
+        }
+        LogLine(std::string("MakeCredential: Decoded via ") + (usedExperimental ? "EXPERIMENTAL_" : "NonExperimental"));
+
+        struct Cleanup
+        {
+            const dynapi::Fns* f;
+            EXPERIMENTAL_PWEBAUTHN_CTAPCBOR_MAKE_CREDENTIAL_REQUEST p;
+            bool useExp;
+            ~Cleanup()
+            {
+                if (p && f)
+                {
+                    if (useExp && f->FreeDecodedMakeCredential)
+                        f->FreeDecodedMakeCredential(p);
+                    else if (!useExp && f->FreeDecodedMakeCredential_NonExp)
+                        f->FreeDecodedMakeCredential_NonExp(p);
+                }
+            }
+        } cleanup{ fns, decoded, usedExperimental };
+
+        // 检查支持的算法是否包含 ES256 (-7)
+        bool es256 = false;
+        for (DWORD i = 0; i < decoded->WebAuthNCredentialParameters.cCredentialParameters; ++i)
+        {
+            const auto& p = decoded->WebAuthNCredentialParameters.pCredentialParameters[i];
+            if (p.lAlg == -7 && p.pwszCredentialType
+                && wcscmp(p.pwszCredentialType, WEBAUTHN_CREDENTIAL_TYPE_PUBLIC_KEY) == 0)
+            {
+                es256 = true; break;
+            }
+        }
+        if (!es256)
+        {
+            LogLine("MakeCredential: RP 不接受 ES256");
+            return NTE_NOT_SUPPORTED;
+        }
+
+        if (m_cancelled.load()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+
+        // 2. 生成 P-256 密钥对
+        std::vector<uint8_t> d, x, y;
+        if (!pk::GenerateP256(d, x, y))
+        {
+            LogLine("MakeCredential: GenerateP256 失败");
+            return NTE_BAD_KEY;
+        }
+
+        // 3. 生成 16 字节 credentialId（UUID 形态）
+        uint8_t credBytes[16];
+        if (BCryptGenRandom(nullptr, credBytes, sizeof(credBytes),
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+        {
+            std::fill(d.begin(), d.end(), 0);
+            return NTE_FAIL;
+        }
+        std::string credentialIdUuid = FormatUuidLike(credBytes);
+        std::vector<uint8_t> credentialId(credBytes, credBytes + 16);
+
+        // 4. 拉取 RP / User 信息
+        std::wstring rpIdW   = decoded->pRpInformation && decoded->pRpInformation->pwszId
+            ? decoded->pRpInformation->pwszId : L"";
+        std::wstring rpNameW = decoded->pRpInformation && decoded->pRpInformation->pwszName
+            ? decoded->pRpInformation->pwszName : rpIdW;
+        std::wstring userNameW = L"user";
+        std::wstring userDisplayW = userNameW;
+        std::vector<uint8_t> userHandle;
+        if (decoded->pUserInformation)
+        {
+            if (decoded->pUserInformation->pwszName)
+                userNameW = decoded->pUserInformation->pwszName;
+            if (decoded->pUserInformation->pwszDisplayName)
+                userDisplayW = decoded->pUserInformation->pwszDisplayName;
+            if (decoded->pUserInformation->cbId > 0 && decoded->pUserInformation->pbId)
+                userHandle.assign(
+                    decoded->pUserInformation->pbId,
+                    decoded->pUserInformation->pbId + decoded->pUserInformation->cbId);
+        }
+        std::string rpIdUtf8;
+        if (decoded->cbRpId > 0 && decoded->pbRpId)
+            rpIdUtf8.assign(reinterpret_cast<const char*>(decoded->pbRpId),
+                            reinterpret_cast<const char*>(decoded->pbRpId) + decoded->cbRpId);
+        else
+            rpIdUtf8 = str::Narrow(rpIdW);
+
+        // 5. 构造 attested credential data
+        // authData = rpIdHash(32) || flags(1) || signCount(4) || aaguid(16) || credIdLen(2BE) || credId(16) || COSE_Key
+        const uint32_t signCount = 1;
+        const uint8_t flags = 0x5D; // UP | UV | AT | BE | BS  (0x01|0x04|0x40|0x08|0x10)
+        auto rpHash = Sha256(reinterpret_cast<const uint8_t*>(rpIdUtf8.data()), rpIdUtf8.size());
+        auto cose = pk::BuildCoseEs256PublicKey(x, y);
+
+        std::vector<uint8_t> authData;
+        authData.reserve(37 + 16 + 2 + 16 + cose.size());
+        authData.insert(authData.end(), rpHash.begin(), rpHash.end());
+        authData.push_back(flags);
+        authData.push_back(static_cast<uint8_t>((signCount >> 24) & 0xFF));
+        authData.push_back(static_cast<uint8_t>((signCount >> 16) & 0xFF));
+        authData.push_back(static_cast<uint8_t>((signCount >> 8) & 0xFF));
+        authData.push_back(static_cast<uint8_t>(signCount & 0xFF));
+        authData.insert(authData.end(),
+            std::begin(kPluginAaguidBytes), std::end(kPluginAaguidBytes));
+        authData.push_back(0x00); // credIdLen high byte
+        authData.push_back(static_cast<uint8_t>(credentialId.size()));
+        authData.insert(authData.end(), credentialId.begin(), credentialId.end());
+        authData.insert(authData.end(), cose.begin(), cose.end());
+
+        // 6. 构造 attestation = "none"，attStmt 为空 map
+        cbor::Encoder att;
+        att.MapHead(3);
+        att.Text("fmt");      att.Text("none");
+        att.Text("attStmt");  att.MapHead(0);
+        att.Text("authData"); att.Bytes(authData);
+        auto attObj = att.take();
+
+        WEBAUTHN_CREDENTIAL_ATTESTATION attestation{};
+        attestation.dwVersion = WEBAUTHN_CREDENTIAL_ATTESTATION_CURRENT_VERSION;
+        attestation.pwszFormatType = L"none";
+        attestation.cbAuthenticatorData = static_cast<DWORD>(authData.size());
+        attestation.pbAuthenticatorData = authData.data();
+        attestation.cbAttestation = 0;
+        attestation.pbAttestation = nullptr;
+        attestation.dwAttestationDecodeType = WEBAUTHN_ATTESTATION_DECODE_NONE;
+        attestation.cbAttestationObject = static_cast<DWORD>(attObj.size());
+        attestation.pbAttestationObject = attObj.data();
+        attestation.cbCredentialId = static_cast<DWORD>(credentialId.size());
+        attestation.pbCredentialId = credentialId.data();
+        // V2+ 字段保持 0/null（value-initialization 已清零）。
+
+        DWORD cb = 0;
+        BYTE* pb = nullptr;
+        HRESULT encHr = E_NOTIMPL;
+        if (usedExperimental && fns->EncodeMakeCredential)
+            encHr = fns->EncodeMakeCredential(&attestation, &cb, &pb);
+        else if (!usedExperimental && fns->EncodeMakeCredential_NonExp)
+            encHr = fns->EncodeMakeCredential_NonExp(&attestation, &cb, &pb);
+        else if (fns->EncodeMakeCredential_NonExp)
+            encHr = fns->EncodeMakeCredential_NonExp(&attestation, &cb, &pb);
+        if (FAILED(encHr) || !pb)
+        {
+            std::fill(d.begin(), d.end(), 0);
+            LogLine("MakeCredential: EncodeMakeCredential 失败 hr=0x" + std::to_string(static_cast<uint32_t>(encHr)));
+            return encHr;
+        }
+
+        // 7. 把新 passkey 写入 Bitwarden
+        std::string keyValueB64Url = pk::EncodeP256Pkcs8Base64Url(d, x, y);
+        std::fill(d.begin(), d.end(), 0);
+        if (keyValueB64Url.empty())
+        {
+            LogLine("MakeCredential: EncodeP256Pkcs8Base64Url 失败");
+            return NTE_BAD_KEY;
+        }
+        std::string userHandleB64 = userHandle.empty()
+            ? std::string{}
+            : Base64UrlNoPad(userHandle.data(), userHandle.size());
+        std::string sess = EnvUtf8(L"BW_SESSION");
+        if (sess.empty())
+        {
+            // 触发一次 LoadBitwardenPasskeys 走解锁兜底
+            std::vector<BitwardenPasskey> tmp;
+            LoadBitwardenPasskeys(tmp, nullptr);
+            sess = EnvUtf8(L"BW_SESSION");
+        }
+        std::string newItemId;
+        bw::CliClient cli;
+        std::wstring werr;
+        if (!sess.empty())
+        {
+            bool ok = cli.CreatePasskeyItem(
+                "Passkey - " + str::Narrow(rpNameW),
+                rpIdUtf8,
+                str::Narrow(rpNameW),
+                userHandleB64,
+                str::Narrow(userNameW),
+                str::Narrow(userDisplayW),
+                credentialIdUuid,
+                keyValueB64Url,
+                signCount,
+                /*discoverable*/ true,
+                sess,
+                newItemId,
+                &werr);
+            LogLine(ok ? ("MakeCredential: Bitwarden 写入 ok id=" + newItemId)
+                       : ("MakeCredential: Bitwarden 写入失败: " + str::Narrow(werr)));
+            // 同步 metadata 到 Windows 缓存
+            if (ok)
+            {
+                std::vector<BitwardenPasskey> ps;
+                ps.reserve(1);
+                BitwardenPasskey bp;
+                bp.itemId = newItemId;
+                bp.itemName = str::Widen("Passkey - " + str::Narrow(rpNameW));
+                bp.rpId = rpIdW;
+                bp.rpName = rpNameW;
+                bp.userName = userNameW;
+                bp.userDisplayName = userDisplayW;
+                bp.credentialId = credentialId;
+                bp.credentialIdRaw = credentialIdUuid;
+                bp.userHandle = userHandle;
+                bp.counter = signCount;
+                ps.push_back(std::move(bp));
+                PluginRegistrationManager::Instance().AddCredentials(ps, nullptr);
+            }
+        }
+        else
+        {
+            LogLine("MakeCredential: 跳过 Bitwarden 写入（BW_SESSION 不可用）");
+        }
+
+        resp->cbEncodedResponse = cb;
+        resp->pbEncodedResponse = pb;
+        LogLine("MakeCredential: 成功 cb=" + std::to_string(cb));
+        return S_OK;
     }
 
     HRESULT PasskeyProviderImpl::GetAssertion(

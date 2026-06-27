@@ -49,6 +49,13 @@ namespace bwpk::dynapi
             BindOpt(g_fns.FreeDecodedGetAssertion_NonExp, m, "WebAuthNFreeDecodedGetAssertionRequest");
             BindOpt(g_fns.EncodeGetAssertion_NonExp, m, "WebAuthNEncodeGetAssertionResponse");
 
+            BindOpt(g_fns.DecodeMakeCredential,        m, "EXPERIMENTAL_WebAuthNDecodeMakeCredentialRequest");
+            BindOpt(g_fns.FreeDecodedMakeCredential,   m, "EXPERIMENTAL_WebAuthNFreeDecodedMakeCredentialRequest");
+            BindOpt(g_fns.EncodeMakeCredential,        m, "EXPERIMENTAL_WebAuthNEncodeMakeCredentialResponse");
+            BindOpt(g_fns.DecodeMakeCredential_NonExp, m, "WebAuthNDecodeMakeCredentialRequest");
+            BindOpt(g_fns.FreeDecodedMakeCredential_NonExp, m, "WebAuthNFreeDecodedMakeCredentialRequest");
+            BindOpt(g_fns.EncodeMakeCredential_NonExp, m, "WebAuthNEncodeMakeCredentialResponse");
+
             if (!(g_fns.DecodeGetAssertion && g_fns.FreeDecodedGetAssertion && g_fns.EncodeGetAssertion)
                 && !(g_fns.DecodeGetAssertion_NonExp && g_fns.FreeDecodedGetAssertion_NonExp && g_fns.EncodeGetAssertion_NonExp))
             {

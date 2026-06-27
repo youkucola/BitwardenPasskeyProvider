@@ -373,6 +373,30 @@ namespace bwpk::bw
             env, out, error);
     }
 
+    bool CliClient::CreateItem(const std::string& encodedJson,
+                               const std::string& session,
+                               std::string& newItemIdOut,
+                               std::wstring* error)
+    {
+        std::vector<std::wstring> env;
+        env.push_back(L"BW_SESSION=" + str::Widen(session));
+        std::string out;
+        if (!RunBw({ L"create", L"item", str::Widen(encodedJson),
+                     L"--nointeraction" }, env, out, error))
+            return false;
+        try
+        {
+            auto j = json::parse(out);
+            newItemIdOut = j.value("id", "");
+            return !newItemIdOut.empty();
+        }
+        catch (...)
+        {
+            if (error) *error = L"bw create item 返回非 JSON";
+            return false;
+        }
+    }
+
     namespace
     {
         std::string Base64Encode(const std::string& bytes)
@@ -445,6 +469,72 @@ namespace bwpk::bw
         }
         std::string encoded = Base64Encode(j.dump());
         return EditItem(itemId, encoded, session, error);
+    }
+
+    bool CliClient::CreatePasskeyItem(const std::string& itemName,
+                                      const std::string& rpId,
+                                      const std::string& rpName,
+                                      const std::string& userHandleB64Url,
+                                      const std::string& userName,
+                                      const std::string& userDisplayName,
+                                      const std::string& credentialIdUuid,
+                                      const std::string& keyValueB64Url,
+                                      uint32_t counter,
+                                      bool discoverable,
+                                      const std::string& session,
+                                      std::string& newItemIdOut,
+                                      std::wstring* error)
+    {
+        // 用 ISO 8601 当前时间
+        SYSTEMTIME st; GetSystemTime(&st);
+        char ts[40];
+        std::snprintf(ts, sizeof(ts),
+            "%04u-%02u-%02uT%02u:%02u:%02u.000Z",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+
+        json item;
+        item["type"] = 1; // Login
+        item["name"] = itemName;
+        item["notes"] = nullptr;
+        item["favorite"] = false;
+        item["fields"] = json::array();
+        item["secureNote"] = nullptr;
+        item["card"] = nullptr;
+        item["identity"] = nullptr;
+        item["folderId"] = nullptr;
+        item["organizationId"] = nullptr;
+        item["collectionIds"] = json::array();
+        item["reprompt"] = 0;
+
+        json login = json::object();
+        login["username"] = userName;
+        login["password"] = nullptr;
+        login["totp"] = nullptr;
+        json uri = json::object();
+        uri["match"] = nullptr;
+        uri["uri"] = std::string("https://") + rpId;
+        login["uris"] = json::array({ uri });
+
+        json cred = json::object();
+        cred["credentialId"] = credentialIdUuid;
+        cred["keyType"]      = "public-key";
+        cred["keyAlgorithm"] = "ECDSA";
+        cred["keyCurve"]     = "P-256";
+        cred["keyValue"]     = keyValueB64Url;
+        cred["rpId"]         = rpId;
+        cred["rpName"]       = rpName;
+        cred["userHandle"]   = userHandleB64Url;
+        cred["userName"]     = userName;
+        cred["userDisplayName"] = userDisplayName;
+        cred["counter"]      = std::to_string(counter);
+        cred["discoverable"] = discoverable ? "true" : "false";
+        cred["creationDate"] = ts;
+        login["fido2Credentials"] = json::array({ cred });
+
+        item["login"] = login;
+
+        std::string encoded = Base64Encode(item.dump());
+        return CreateItem(encoded, session, newItemIdOut, error);
     }
 
     std::vector<BitwardenPasskey> CliClient::ParsePasskeys(const std::string& jsonStr,

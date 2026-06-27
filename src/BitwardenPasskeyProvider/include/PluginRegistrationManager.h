@@ -39,6 +39,11 @@ namespace bwpk
         bool SyncCredentials(const std::vector<BitwardenPasskey>& passkeys,
                              std::wstring* err = nullptr);
 
+        // 仅追加（不清空），用于刚刚 MakeCredential 后把新 passkey 元数据
+        // 加到系统缓存。
+        bool AddCredentials(const std::vector<BitwardenPasskey>& passkeys,
+                            std::wstring* err = nullptr);
+
         // 读取保存的 Windows 操作签名公钥。可能为空（早期注册前）。
         std::vector<uint8_t> LoadOpSignPubKey() const;
 

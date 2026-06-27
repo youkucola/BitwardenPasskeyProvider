@@ -236,6 +236,63 @@ namespace bwpk
         return true;
     }
 
+    bool PluginRegistrationManager::AddCredentials(const std::vector<BitwardenPasskey>& passkeys,
+                                                   std::wstring* err)
+    {
+        const dynapi::Fns* fns = nullptr;
+        if (!dynapi::EnsureLoaded(&fns))
+        {
+            if (err) *err = L"webauthn.dll 不可用";
+            return false;
+        }
+        if (passkeys.empty()) return true;
+
+        std::vector<std::wstring> rpIds, rpNames, userNames, userDisplays;
+        rpIds.reserve(passkeys.size());
+        rpNames.reserve(passkeys.size());
+        userNames.reserve(passkeys.size());
+        userDisplays.reserve(passkeys.size());
+
+        std::vector<WEBAUTHN_PLUGIN_CREDENTIAL_DETAILS> details;
+        details.reserve(passkeys.size());
+
+        for (const auto& p : passkeys)
+        {
+            if (p.credentialId.empty() || p.userHandle.empty()
+                || p.rpId.empty() || p.userName.empty())
+                continue;
+            rpIds.push_back(p.rpId);
+            rpNames.push_back(p.rpName.empty() ? p.rpId : p.rpName);
+            userNames.push_back(p.userName);
+            userDisplays.push_back(p.userDisplayName.empty()
+                ? p.userName : p.userDisplayName);
+
+            WEBAUTHN_PLUGIN_CREDENTIAL_DETAILS d{};
+            d.cbCredentialId = static_cast<DWORD>(p.credentialId.size());
+            d.pbCredentialId = p.credentialId.data();
+            d.pwszRpId       = rpIds.back().c_str();
+            d.pwszRpName     = rpNames.back().c_str();
+            d.cbUserId       = static_cast<DWORD>(p.userHandle.size());
+            d.pbUserId       = p.userHandle.data();
+            d.pwszUserName        = userNames.back().c_str();
+            d.pwszUserDisplayName = userDisplays.back().c_str();
+            details.push_back(d);
+        }
+        if (details.empty()) return true;
+
+        HRESULT hr = fns->AddCredentials(
+            kPluginClsid,
+            static_cast<DWORD>(details.size()),
+            details.data());
+        if (FAILED(hr))
+        {
+            if (err) *err = L"AddCredentials 失败, HRESULT=0x"
+                          + std::to_wstring(static_cast<uint32_t>(hr));
+            return false;
+        }
+        return true;
+    }
+
     bool PluginRegistrationManager::SaveOpSignPubKey(const std::vector<uint8_t>& blob) const
     {
         return WriteReg(kPluginRegistryPath, kRegOpSignPubKey, blob);
